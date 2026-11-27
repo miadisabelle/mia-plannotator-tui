@@ -1,12 +1,15 @@
 ---
 name: plannotator-tui
-description: Open a Markdown plan or document for the human to review and annotate in a Herdr pane; their feedback arrives as your next message. Use when you have written a plan, spec, or design document that needs human review before you act on it. Draft; not yet wired into an installer.
+description: Open a Markdown plan or document for the human to review and annotate in a Herdr or Rex pane or a herdr-core terminal; their feedback arrives as your next message. Use when you have written a plan, spec, or design document that needs human review before you act on it. Draft; not yet wired into an installer.
 ---
 
 # plannotator-tui: hand a document to the human for review
 
-Only when `HERDR_ENV=1` (you are running inside Herdr). Otherwise tell the human where the
-file is and ask them to review it.
+Only when `HERDR_ENV=1` (you are running inside Herdr), `REX_BLOCK` is set (inside Rex) or
+`HC_TERMINAL_ID` is set (inside herdr-core). Otherwise tell the human where the file is and ask
+them to review it. Inside Rex, use `plannotator-tui rex open`, and inside herdr-core
+`plannotator-tui hc open`, wherever this says `plannotator-tui herdr open`; `--gate` works the
+same.
 
 1. Write the document to a file. Do not paste it into chat as well.
 2. Open it for review, from your own pane:
@@ -29,6 +32,21 @@ file is and ask them to review it.
    ```
 
    Address every item, then continue.
+
+   When you need an explicit sign-off before you act, open it with `--gate`:
+
+   ```bash
+   plannotator-tui herdr open docs/plans/auth.md --gate
+   ```
+
+   The human can then approve. An approval arrives as `The user approved.`, or as a message
+   headed `# Approved with Notes` whose notes are guidance, not a request to revise. Numbered
+   feedback still means revise; no message means they closed it without deciding.
+
+In a code review (`plannotator-tui review`), a comment on code arrives as
+`### Lines 8-10 (new)` (or `(old)`) under its file, with the code of those lines quoted under
+`**Highlighted text:**`. Those are the lines the human selected, with `v` or by dragging
+with the mouse.
 
 When you list files you want the human to open, print them as `file://` hyperlinks (OSC 8)
 so Ctrl-click in Herdr opens them in plannotator-tui:

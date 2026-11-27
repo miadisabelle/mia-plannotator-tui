@@ -8,16 +8,18 @@ use std::sync::OnceLock;
 use anyhow::Result;
 use plannotator_tui_hosts::Message;
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr as _;
 
 use super::{App, Mode, Open};
+use crate::keys::{self, Action};
 use crate::last::message_source;
 use crate::theme::palette;
+use crate::ui::hints::picker as picker_help;
 
 const PICK_MAX_WIDTH: u16 = 90;
 
@@ -98,25 +100,31 @@ impl App {
 
     pub(super) fn pick_key(&mut self, key: KeyEvent) -> Result<()> {
         let last = self.candidates.len().saturating_sub(1);
-        match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.pick_cursor = (self.pick_cursor + 1).min(last);
-                return self.show_candidate(self.pick_cursor);
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.pick_cursor = self.pick_cursor.saturating_sub(1);
-                return self.show_candidate(self.pick_cursor);
-            }
-            KeyCode::Enter => return self.open_candidate(self.pick_cursor),
-            KeyCode::Esc => {
+        // Half the rows drawn last, as `page-down` moves half a page in the document.
+        let page = (self.geometry.pick_rows.len() / 2).max(1);
+        let cursor = self.pick_cursor;
+        let target = match self.keys.action(&key, keys::PICK) {
+            Some(Action::Down) => (cursor + 1).min(last),
+            Some(Action::Up) => cursor.saturating_sub(1),
+            Some(Action::PageDown) => (cursor + page).min(last),
+            Some(Action::PageUp) => cursor.saturating_sub(page),
+            Some(Action::Top) => 0,
+            Some(Action::Bottom) => last,
+            Some(Action::Confirm) => return self.open_candidate(cursor),
+            Some(Action::Back) => {
                 self.show_candidate(self.pick_return)?;
                 self.pick_cursor = self.pick_return;
                 self.mode = Mode::Browse;
+                return Ok(());
             }
-            KeyCode::Char('q') => self.quit = true,
-            _ => {}
-        }
-        Ok(())
+            Some(Action::Quit) => {
+                self.quit = true;
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        self.pick_cursor = target;
+        self.show_candidate(target)
     }
 
     pub(super) fn pick_mouse(&mut self, mouse: MouseEvent) -> Result<()> {
@@ -134,31 +142,47 @@ impl App {
     }
 
     pub(super) fn draw_pick(&mut self, frame: &mut Frame) {
-        let area = frame.area();
+        let area = self.viewport(frame.area());
         let width = PICK_MAX_WIDTH.min(area.width.saturating_sub(4)).max(20);
         let rows = self.candidates.len() as u16;
         let height = (rows + 2).min(area.height.saturating_sub(2)).max(3);
-        let rect = Rect { x: (area.width - width) / 2, y: (area.height - height) / 2, width, height };
+        let rect = Rect {
+            x: area.x + (area.width - width) / 2,
+            y: area.y + (area.height - height) / 2,
+            width,
+            height,
+        };
         frame.render_widget(Clear, rect);
         let boxed = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(Color::Cyan))
+            .border_style(Style::new().fg(palette().accent))
             .title(Span::styled(" which message? ", Style::new().dim()))
             .title_bottom(Span::styled(
-                " ↑↓ preview · enter open · esc cancel · q quit ",
+                picker_help(
+                    "preview",
+                    [
+                        self.keys.labelled(Action::Confirm, "open"),
+                        self.keys.labelled(Action::Back, "cancel"),
+                        self.keys.labelled(Action::Quit, "quit"),
+                    ],
+                ),
                 Style::new().dim(),
             ));
         let inner = boxed.inner(rect);
         frame.render_widget(boxed, rect);
         let mut pick_rows = Vec::new();
+        let visible = usize::from(inner.height).max(1);
+        let start = self.pick_cursor.saturating_sub(visible - 1);
         let lines: Vec<Line<'static>> = self
             .candidates
             .iter()
             .enumerate()
-            .take(usize::from(inner.height))
+            .skip(start)
+            .take(visible)
             .map(|(index, message)| {
-                let row = Rect { x: inner.x, y: inner.y + index as u16, width: inner.width, height: 1 };
+                let row =
+                    Rect { x: inner.x, y: inner.y + (index - start) as u16, width: inner.width, height: 1 };
                 pick_rows.push((row, index));
                 let text =
                     fit(&pick_label(message, self.clock_offset), usize::from(inner.width).saturating_sub(1));

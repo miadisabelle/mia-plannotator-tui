@@ -8,29 +8,45 @@ use plannotator_tui_schema::Provenance;
 use super::feedback::{Feedback, FeedbackPart, ReviewCounts, SendScope};
 use super::{App, Mode};
 use crate::delivery::{Clipboard, Delivery as _, DeliveryError};
+use crate::gate::{Decision, Gate};
+use crate::keys::Action;
 use crate::store::{Location, Store};
 
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum SendState {
-    Ready,
-    Sent,
-    Blocked(String),
+use crate::ui::send_button::LastSend;
+pub(super) use crate::ui::send_button::SendState;
+
+/// A send waiting on the agent picker that Send opened: what to send, and whether to close after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PickThen {
+    scope: SendScope,
+    close: bool,
 }
 
 impl App {
+    fn default_scope(&self) -> SendScope {
+        if self.is_file_review() { SendScope::Pending } else { SendScope::All }
+    }
+
     pub(super) fn send_feedback(&mut self) -> Result<()> {
-        let scope = if self.is_file_review() { SendScope::Pending } else { SendScope::All };
-        self.send_feedback_scope(scope)
+        self.send_feedback_scope(PickThen { scope: self.default_scope(), close: false }, true)
     }
 
     pub(super) fn resend_all(&mut self) -> Result<()> {
-        self.send_feedback_scope(SendScope::All)
+        self.send_feedback_scope(PickThen { scope: SendScope::All, close: false }, true)
     }
 
-    fn send_feedback_scope(&mut self, scope: SendScope) -> Result<()> {
+    /// Send what the picker that Send opened was waiting for, to the target now chosen.
+    pub(super) fn send_picked(&mut self, then: PickThen) -> Result<()> {
+        self.send_feedback_scope(then, false)
+    }
+
+    /// Send `then.scope`. With `ask`, a review that nothing named a target for opens the
+    /// agent picker first when an agent is within reach, and sends once one is chosen.
+    fn send_feedback_scope(&mut self, then: PickThen, ask: bool) -> Result<()> {
+        let PickThen { scope, close } = then;
         let mut feedback = self.prepare_feedback(scope)?;
         if self.tree.is_some() {
             self.folder_counts = std::mem::take(&mut feedback.counts);
@@ -42,15 +58,27 @@ impl App {
             } else {
                 "nothing to send".into()
             });
+            self.quit |= close;
             return Ok(());
+        }
+        if ask {
+            let folder = crate::ui::agent_picker::real(&self.review_folder());
+            if let Some(picker) = self.reach.picker_for_send(self.delivery.as_ref(), &folder) {
+                self.agent_picker = picker;
+                self.pick_then = Some(then);
+                self.mode = Mode::PickTarget;
+                return Ok(());
+            }
         }
         let target = self.delivery.describe();
         let retry = if scope == SendScope::All && self.is_file_review() { 'R' } else { 'E' };
         match self.delivery.deliver(&feedback.text) {
             Ok(()) => {
                 let files = feedback.parts.len();
-                self.archive_submission(&mut feedback);
+                let sent = (feedback.text.clone(), feedback.count);
+                self.archive_submission(&mut feedback, "feedback");
                 let errors = self.remember_delivery(&mut feedback, &target);
+                self.last_send = LastSend::to(self.delivery.is_agent());
                 self.derive_send_state();
                 let verb = if self.delivery.is_agent() { "sent" } else { "copied" };
                 let across = if self.tree.is_some() {
@@ -61,6 +89,9 @@ impl App {
                     String::new()
                 };
                 let mut status = format!("{verb} {} annotation(s){across} → {target}", feedback.count);
+                if let Some(notice) = self.delivery.notice() {
+                    let _ = write!(status, " · {notice}");
+                }
                 if !errors.is_empty() {
                     let _ = write!(
                         status,
@@ -69,21 +100,24 @@ impl App {
                     );
                 }
                 self.status = Some(status);
+                // A gated review ends with the first send: one review, one decision.
+                if self.gate != Gate::Off {
+                    let (feedback, count) = sent;
+                    self.decision = Some(Decision::Annotated { feedback, count });
+                    self.quit = true;
+                }
             }
-            Err(DeliveryError::Blocked(msg)) => {
-                let copied = if self.copy_fallback(&feedback.text) { " · copied to clipboard" } else { "" };
-                self.status = Some(format!("{target} is at a dialog{copied} · {retry} retry"));
-                self.send_state = SendState::Blocked(msg);
-            }
-            Err(DeliveryError::Unavailable(msg)) => {
-                let copied = if self.copy_fallback(&feedback.text) { " · copied to clipboard" } else { "" };
-                self.status = Some(format!("no agent to send to ({msg}){copied} · {retry} retry"));
+            Err(error) => {
+                let copied = error.wants_copy() && self.copy_fallback(&feedback.text);
+                self.status = Some(error.status(&target, copied, retry));
                 self.derive_send_state();
+                if let DeliveryError::Blocked(msg) = error {
+                    self.send_state = SendState::Blocked(msg);
+                }
             }
-            Err(DeliveryError::Failed(err)) => {
-                self.status = Some(format!("send failed: {err:#} · {retry} retry"));
-                self.derive_send_state();
-            }
+        }
+        if close {
+            self.quit = !self.has_unsent();
         }
         Ok(())
     }
@@ -94,7 +128,7 @@ impl App {
 
     /// Keep the ids from the body we delivered. Attempt every file even when one record
     /// cannot be saved, and refresh counts from any intervening changes.
-    fn remember_delivery(&mut self, feedback: &mut Feedback, target: &str) -> Vec<String> {
+    pub(super) fn remember_delivery(&mut self, feedback: &mut Feedback, target: &str) -> Vec<String> {
         let mut errors = Vec::new();
         for mut part in feedback.parts.drain(..) {
             if let Err(err) = self.record_feedback_delivery(&mut part, target) {
@@ -141,7 +175,8 @@ impl App {
 
     /// The shared submission history records only the selected feedback. Finishing a
     /// review has its own complete copies in the annotation record and does not rely on it.
-    fn archive_submission(&self, feedback: &mut Feedback) {
+    /// `decision` is the archive's word for it: `feedback` for a send, or a gate's decision.
+    pub(super) fn archive_submission(&self, feedback: &mut Feedback, decision: &str) {
         use crate::archive::{self, Submission, Target};
         if !archive::enabled(|key| std::env::var(key).ok(), &self.data_dir) {
             return;
@@ -169,11 +204,13 @@ impl App {
             data_dir: &self.data_dir,
             project: &self.project,
             surface,
+            decision,
             origin,
             target,
             feedback: &feedback.text,
             annotations,
             count: feedback.count,
+            images: feedback.images,
             now_ms: None,
         });
     }
@@ -189,27 +226,41 @@ impl App {
     pub(super) fn send_label(&self) -> String {
         let target = self.delivery.describe();
         let count = self.send_count();
+        // Nothing named a target, but Send asks which agent first.
+        let asks = self.reach.asks(self.delivery.as_ref());
+        let key = match self.keys.hint(Action::Send) {
+            key if key.is_empty() => String::new(),
+            key => format!(" ({key})"),
+        };
+        match &self.send_state {
+            SendState::Blocked(_) => return format!("{target} at a dialog · retry{key}"),
+            SendState::Sent if self.delivery.is_agent() => return format!("Sent ✓ ▸ {target}"),
+            SendState::Sent if self.last_send == LastSend::Clipboard => return "Copied ✓".to_owned(),
+            SendState::Sent => return "Sent ✓".to_owned(),
+            SendState::Ready => {}
+        }
         if self.is_file_review() {
-            let verb = if self.delivery.is_agent() { "Send" } else { "Copy" };
+            let verb = if self.delivery.is_agent() || asks { "Send" } else { "Copy" };
             let across = if self.tree.is_some() {
                 format!(" across {} files", self.pending_file_count())
             } else {
                 String::new()
             };
-            let to = if self.delivery.is_agent() { format!(" ▸ {target}") } else { String::new() };
-            return format!("{verb} {count} new{across}{to} (E)");
+            let to = if self.delivery.is_agent() {
+                format!(" ▸ {target}")
+            } else if asks {
+                " ▸ choose agent".to_owned()
+            } else {
+                String::new()
+            };
+            return format!("{verb} {count} new{across}{to}{key}");
         }
         if self.delivery.is_agent() {
-            match &self.send_state {
-                SendState::Ready => format!("Send {count} to {target} ▸"),
-                SendState::Sent => format!("Sent ▸ {target}"),
-                SendState::Blocked(_) => format!("{target} at a dialog · click to retry"),
-            }
+            format!("Send {count} to {target} ▸")
+        } else if asks {
+            format!("Send {count} ▸ choose agent")
         } else {
-            match &self.send_state {
-                SendState::Sent => "Copied".to_owned(),
-                SendState::Ready | SendState::Blocked(_) => format!("Copy {count} as feedback"),
-            }
+            format!("Copy {count} as feedback")
         }
     }
 
@@ -229,10 +280,9 @@ impl App {
 
     /// Send, then quit unless something is still unsent. A refused send keeps the app open
     /// so the footer can say why; an empty review or a clipboard copy has nothing to wait for.
+    /// When Send asks which agent first, the quit waits for that choice.
     pub(super) fn send_and_quit(&mut self) -> Result<()> {
-        self.send_feedback()?;
-        self.quit = !self.has_unsent();
-        Ok(())
+        self.send_feedback_scope(PickThen { scope: self.default_scope(), close: true }, true)
     }
 
     pub(super) fn derive_send_state(&mut self) {

@@ -100,7 +100,8 @@ reference for `plannotator-tui-hosts`; knowledge copied, not code.
 **Host detection is an env-var chain, then a fallback.** `PLANNOTATOR_ORIGIN` override
 (validated) > `CODEX_THREAD_ID` > `COPILOT_CLI` > `OPENCODE` > `GEMINI_CLI` > `OMPCODE`
 (last: OMP exports it into every shell it spawns) > default Claude Code. We mirror it with
-`PLANNOTATOR_TUI_HOST` as the override. `cwd` is never identity.
+`PLANNOTATOR_TUI_HOST` as the override, and add `ANTIGRAVITY_AGENT` / `ANTIGRAVITY_CONVERSATION_ID`
+(exported into `agy`'s shells) right after `COPILOT_CLI`. `cwd` is never identity.
 
 **Claude Code session resolution — the deterministic part.** Claude Code writes
 `~/.claude/sessions/<pid>.json` per running session: `{pid, sessionId, cwd, startedAt, …}`
@@ -240,6 +241,21 @@ Delivery outcomes are typed (`Blocked`, `Unavailable`, `Failed`) because the app
 differently: a blocked agent means "retry later", so the text is also put on the clipboard
 and nothing is lost; a missing agent means the clipboard is the target now.
 
+Amended 2026-11-19: a blocked agent no longer copies. With the agent picker, the agent at a
+dialog is a target you chose, and a copy you did not ask for overwrote your clipboard while the
+notes stayed pending anyway. Now a blocked send sends and copies nothing, keeps the notes
+pending, and the button and footer say the agent is at a dialog; `E` retries. This holds for
+every agent target (Herdr, Rex, herdr-core, a delivery command's exit 75) in document and code
+reviews. A missing agent (`Unavailable`) still copies.
+
+Amended 2026-11-23: once everything is sent the button reads `Sent ✓ ▸ claude` (`Copied ✓`
+for the clipboard) instead of a zero count, and a blocked agent reads
+`claude at a dialog · retry (E)` in document and code reviews alike. Each state takes its text
+and background colours from the 256-colour table, never from the 16 ANSI colours a terminal
+theme remaps, at 4.5:1 or more in the dark and light themes. The same holds for the Approve and
+Review buttons, the floating toolbar's labels, the current search match and the light cursor;
+one table-driven test (`ui::chips`) checks every pair.
+
 `annotations.json` gains `deliveries: [{at, target, annotation_ids}]`. It is what lets the
 button say "Sent" after a restart and, later, lets Workspaces know which comments the agent
 has already seen. It is append-only and absent until the first send, so records written by
@@ -355,13 +371,69 @@ branch `beta`, `packages/cli`) keeps the same data directory and, on the standar
 `time_updated`, `time_archived`) and `session_message` (`type` is the role, `seq` the order,
 `data` the payload; an assistant's text is `content[].type == "text"`, a user's is `text`;
 `synthetic`, `system`, `skill`, `shell`, `compaction` and the `*-switched` rows are not
-rendered). There is no `part` table. Other channels use `opencode-<channel>.db` beside it
-(`packages/cli/src/server-process.ts`). After the v1 migration both table families hold data,
+rendered). This version has no part table; 2.4 adds one (below). Other channels use
+`opencode-<channel>.db` beside it (`packages/cli/src/server-process.ts`). After the v1 migration both table families hold data,
 so the reader now considers every `opencode*.db` in the data dir and both schemas, and picks
 the newest top-level unarchived session for the cwd across all of them; a `--session-id` is
 looked up in whichever table holds it. Verified against the `beta` source
 (`packages/core/src/session/sql.ts`, `packages/schema/src/session-message.ts`,
 `packages/util/src/global-roots.ts`) and a mixed-schema fixture reproducing the report.
+
+**OpenCode 2.4** (2026-11-25, plannotator-tui#209, #203). OpenCode 2.4 (migration
+`20261029002625_session_part`) writes each part of an assistant message as its own
+`session_part` row (`message_id`, `session_id`, `ordinal`, `type`, `data`) and leaves
+`session_message.data.content` empty, so the reader found no recent replies. A session
+resumed under 2.4 holds both shapes. A reply's text is its inline `content[]` text when it has
+any, else its `text` parts in `ordinal` order, so no reply is listed twice; `reasoning`,
+`tool` and `step` parts, and parts flagged `synthetic` or `ignored`, are not reply text. The
+shape is decided per reply, not by `session_v2.version`, which a resumed session keeps.
+OpenCode's own reader (`withParts` in `packages/core/src/session/history.ts`) shows the parts
+and then any inline content; both exist only when an older build wrote to a message 2.4 had
+split. A database without `session_part` reads as before, and the part query is prepared on
+the first reply that needs it, so a session whose replies are all inline never depends on that
+table's columns. A part row that will not parse fails the read and names the session, message
+and database: it was selected for that reply, so skipping it would drop text silently.
+Verified against the `dev` source (the migration, `packages/core/src/session/sql.ts`,
+`history.ts`, `projector.ts`) and a synthetic 2.4 database.
+
+**Command Code** (2026-10-27, plannotator-tui#106). Command Code writes pi's session format:
+a `session` header with the `cwd`, then `id`/`parentId` entries (`message`, `session_info`,
+`model_change`, ...), so it is pi's reader over another layout,
+`~/.commandcode/projects/<slug>/<uuid>.jsonl`. The slug is `@sindresorhus/slugify(cwd)` or
+`root` (`getProjectDirName` in `command-code` 1.88.0): lowercased, camel case split into
+words, every run of other characters one `-`. That is lossy (`/w/My Proj` and `/w/my-proj`
+share a directory) and non-ASCII is transliterated, which we do not reproduce, so a session
+counts for a cwd only when its header names that cwd: the slug directory is searched first,
+then every project directory, newest by last write as pi ranks them, and a cwd with no
+session of its own yields nothing rather than another folder's reply. The same directories
+hold `<uuid>.checkpoints.jsonl` sidecars; only uuid-named files are sessions. Herdr labels the
+agent `cmd` (the foreground process is `node`, which names no agent), so the label selects the
+host and the pane's cwd selects the session. Command Code reports its session id to Herdr
+when it runs its own Herdr integration; that id is looked up as `<id>.jsonl`, slug directory
+first.
+
+**Antigravity CLI** (2026-10-27, herdr-annotate#70). `agy` keeps one directory per
+conversation in its app data directory (`$ANTIGRAVITY_CLI_HOME` or `$ANTIGRAVITY_APP_DATA_DIR`, else
+`~/.gemini/antigravity-cli`, `%USERPROFILE%` on Windows):
+`brain/<conversation id>/.system_generated/logs/transcript_full.jsonl`, one step per line.
+`transcript.jsonl` beside it truncates long `content` and is never read. A reply is a
+`PLANNER_RESPONSE` step's non-empty `content`, verbatim; a step that only calls tools has
+none. Prompts are `USER_INPUT` steps wrapped in `<USER_REQUEST>`/`<ADDITIONAL_METADATA>`,
+returned as written because only replies are shown. Each step's `step_index` is its message
+id. Herdr labels the agent `agy` and reports the conversation id as `agent_session`
+(`kind: id`), which names the transcript directly. Without an id, the conversation is chosen
+by folder, and a transcript does not record its folder. Two other files do:
+`conversation_summaries.db` (`workspace_uris`, a JSON array of `file://` URIs, per
+`conversation_id`) and `history.jsonl` (each prompt's `workspace`, and its `conversationId`
+from the second prompt on). Both are read, the database read-only through the same
+`immutable` fallback as the other `SQLite` hosts. Subagent rows (`parent_conversation_id`
+set) are skipped. A conversation whose workspace is the cwd wins over one whose workspace only
+contains it, and the newest transcript by last write wins within each. When the database is
+missing or unreadable, the history alone decides. A transcript nobody ties to the cwd is never
+shown, so an unverified newer conversation does not stand in for this folder's. The error
+names both files and the database failure. Verified against `agy` 1.2.7's files on macOS and
+the sample in herdr-annotate#70. The `presence/<id>.lock` files outlive their sessions and are
+not used.
 
 
 ## 15. The cursor can roam before selecting (2026-09-18)
@@ -376,3 +448,60 @@ mode still forces the selection to start at the top and be shrunk from below. Sp
 top-level list into one block per item was built and dropped: it made `j`/`k` + `c` reach a
 bullet directly, but changed rendering (a block gap between every bullet) and the block
 model for everyone, when roaming already reaches any line.
+
+## 16. Images on a note are local paths under `plannotator_tui` (2026-10-27)
+
+A note can carry images, rebuilt from plannotator-tui#73. Workspaces' `attachments` holds
+uploaded `https://` URLs and rejects anything else, so a local file cannot go there. The
+paths live in the annotation's own `plannotator_tui` namespace (`{"images": ["/abs/a.png"]}`),
+omitted when empty, so a note without images keeps the server shape and older records load
+unchanged. Feedback writes one `Image: <absolute path>` line per image: the whole line is the
+path, so spaces need no escaping, and agents open a path more readily than a `file://` URL.
+Nothing is copied or uploaded; uploading belongs to a future Workspaces sync.
+
+## 17. Gate mode: an explicit Approve and one decision per review (2026-10-28)
+
+Rebuilt from plannotator-tui#121. Quitting with no notes was ambiguous: a wrapper could not
+tell "approved" from "closed", and had to guess. `--gate` adds an Approve action (`A`, and a
+header button on the edge), separate from Send and quit, and makes the review end with one
+decision: `approved` (Approve; unsent notes ride along as approval notes), `annotated` (a
+successful Send) or `dismissed` (quit). Decision 2 still holds: approval is not a kind of
+annotation, it is this per-review object.
+
+The output contract is Plannotator's `annotate --gate`, read from
+`apps/hook/server/strict-annotate-result.ts`, `annotate-output.ts`, `host-result.ts` and
+`packages/shared/prompts.ts`, `feedback-archive.ts`, `packages/server/annotate.ts`:
+
+- Plaintext (`--gate`): `The user approved.`, or the `approvedWithNotes` prompt with a
+  `File:`/`Folder:` line when notes ride along; the feedback on a send; nothing on quit.
+- `--json`: one line, `{"decision":…,"feedback":…}`, plus `annotationCount` and `target`
+  as the browser adds them. `--json` alone decides without an Approve, as in the browser.
+- `--require-approval` exits 0 only on approval and 1 otherwise. `--result-file` publishes
+  the strict record (decision and feedback only) atomically: a `0600` temporary file beside
+  it, then a hard link, which fails rather than overwrite. Both need `--gate --json`, and
+  under either one every failure of the gate itself exits 2, so a typo never reads as a
+  rejection. Stdout is written before the file, as in the browser.
+- The feedback archive gets the browser's decision words: `approved`,
+  `approved-with-notes`, `feedback`, `dismissed`. A dismissal is archived only in a gated
+  review; an ordinary quit still records nothing.
+
+Where the TUI differs, and why:
+
+- A send ends a gated review. An ordinary review stays open across sends; a gate cannot,
+  because a script waits for exactly one answer.
+- The review draws on stdout, so a gated review refuses to start when stdout is not a
+  terminal (`$(…)` capture would hide it and wait forever). Scripts read `--result-file`.
+- With no agent pane the target is the caller (`Send 2 new ▸ caller`): sending copies
+  nothing to the clipboard, because the decision is the output.
+- Plannotator's prompts can be overridden in its `config.json`; this client always uses the
+  default wording. There is no free-text "Approve with a note…": a note on a block is the
+  same thing here. The content digest in #121's last point is not built.
+
+Inside Herdr, `herdr open --gate [--result-file PATH]` passes `PLANNOTATOR_TUI_GATE=1` and
+`PLANNOTATOR_TUI_RESULT_FILE` to the pane, which delivers the approval message (or the
+numbered feedback, as an ordinary send would) to the agent and publishes the result file.
+The launcher returns when the pane opens, so it has no exit-code contract; it checks the
+result path first so a taken name fails before anyone reviews.
+
+`approve` is a new rebindable action. Its default key yields when a config already gives
+`A` to an action that is live at the same time, so a config that loaded before still loads.

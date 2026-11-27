@@ -70,6 +70,36 @@ pub(crate) struct AgentTarget {
     pub(crate) transcript: Option<String>,
 }
 
+/// The reviewed changeset of a code review (`FeedbackReviewTarget`): the refs that
+/// regenerate the diff, never the patch itself.
+#[cfg_attr(not(unix), allow(dead_code, reason = "only the code review sends one"))]
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReviewTarget {
+    pub(crate) vcs_type: &'static str,
+    pub(crate) diff_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) base: Option<String>,
+    /// A pull request review's `PR #<n>`, as the browser's PR review names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) git_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pr: Option<PrTarget>,
+    pub(crate) cwd: String,
+    pub(crate) changed_files: usize,
+    pub(crate) patch_bytes: usize,
+}
+
+/// The pull request a code review was of (`FeedbackReviewTarget.pr`).
+#[cfg_attr(not(unix), allow(dead_code, reason = "only the code review sends one"))]
+#[derive(Debug, Serialize)]
+pub(crate) struct PrTarget {
+    pub(crate) provider: &'static str,
+    /// `owner/repo`.
+    pub(crate) repo: String,
+    pub(crate) number: u64,
+}
+
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Target {
@@ -77,6 +107,8 @@ pub(crate) struct Target {
     pub(crate) file_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) agent: Option<AgentTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) review: Option<ReviewTarget>,
 }
 
 impl Target {
@@ -91,13 +123,19 @@ impl Target {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the code review sends one"))]
+    pub(crate) fn review(review: ReviewTarget) -> Self {
+        Self { review: Some(review), ..Self::default() }
+    }
+
     fn is_empty(&self) -> bool {
-        self.file_path.is_none() && self.agent.is_none()
+        self.file_path.is_none() && self.agent.is_none() && self.review.is_none()
     }
 }
 
-/// One submitted annotation, in the archive's lenient shallow shape.
-#[derive(Debug, Serialize)]
+/// One submitted annotation, in the archive's lenient shallow shape. A code-review note
+/// fills the file, line and side fields; a document note leaves them out.
+#[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AnnotationRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -108,6 +146,18 @@ pub(crate) struct AnnotationRecord {
     pub(crate) text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) original_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) line_start: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) line_end: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) side: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) author: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -133,7 +183,7 @@ struct Record<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     origin: Option<&'a str>,
     surface: &'a str,
-    decision: &'static str,
+    decision: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<&'a Target>,
     #[serde(skip_serializing_if = "str::is_empty")]
@@ -150,6 +200,9 @@ pub(crate) struct Submission<'a> {
     pub(crate) project: &'a str,
     /// "annotate" | "annotate-folder" | "annotate-last".
     pub(crate) surface: &'a str,
+    /// "feedback" for a send; a gated review also writes "approved", "approved-with-notes"
+    /// and "dismissed".
+    pub(crate) decision: &'a str,
     /// Receiving agent host in Plannotator's spelling; absent for clipboard delivery.
     pub(crate) origin: Option<String>,
     pub(crate) target: Target,
@@ -157,6 +210,8 @@ pub(crate) struct Submission<'a> {
     /// Per-annotation records; empty in folder mode, where `count` still carries the total.
     pub(crate) annotations: Vec<AnnotationRecord>,
     pub(crate) count: usize,
+    /// Local image paths attached to the sent notes.
+    pub(crate) images: usize,
     /// Milliseconds since the epoch; tests pin it, callers pass `None` for now.
     pub(crate) now_ms: Option<u128>,
 }
@@ -184,11 +239,11 @@ fn try_append(submission: &Submission<'_>) -> std::io::Result<PathBuf> {
         project: submission.project,
         origin: submission.origin.as_deref(),
         surface: submission.surface,
-        decision: "feedback",
+        decision: submission.decision,
         target: (!submission.target.is_empty()).then_some(&submission.target),
         feedback: submission.feedback,
         annotations: &submission.annotations,
-        counts: Counts { annotations: submission.count, external: 0, images: 0 },
+        counts: Counts { annotations: submission.count, external: 0, images: submission.images },
         record_file: None,
     };
 
@@ -210,7 +265,8 @@ fn try_append(submission: &Submission<'_>) -> std::io::Result<PathBuf> {
 fn write_sidecar(project_dir: &Path, submission: &Submission<'_>, ts: &str) -> std::io::Result<String> {
     let records_dir = project_dir.join("records");
     std::fs::create_dir_all(&records_dir)?;
-    let base = format!("{}-{}-feedback-{CLIENT}", ts.replace([':', '.'], "-"), submission.surface);
+    let base =
+        format!("{}-{}-{}-{CLIENT}", ts.replace([':', '.'], "-"), submission.surface, submission.decision);
     let body = render_markdown(submission, ts);
     for n in 1..=100u32 {
         let name = if n == 1 { format!("{base}.md") } else { format!("{base}-{n}.md") };
@@ -257,7 +313,7 @@ fn render_markdown(submission: &Submission<'_>, ts: &str) -> String {
     let mut lines = vec![format!("# {title}"), String::new()];
     lines.push(format!("- Submitted: {ts}"));
     lines.push(format!("- Surface: {}", submission.surface));
-    lines.push("- Decision: feedback".to_owned());
+    lines.push(format!("- Decision: {}", submission.decision));
     lines.push(format!("- Project: {}", submission.project));
     if let Some(origin) = &submission.origin {
         lines.push(format!("- Origin: {origin}"));
@@ -323,6 +379,7 @@ mod tests {
             data_dir,
             project: "demo",
             surface: "annotate",
+            decision: "feedback",
             origin: Some("claude-code".to_owned()),
             target: Target::file(Path::new("/work/plan.md")),
             feedback,
@@ -331,8 +388,10 @@ mod tests {
                 kind: Some("comment".to_owned()),
                 text: Some("tighten this".to_owned()),
                 original_text: Some("the selected text".to_owned()),
+                ..AnnotationRecord::default()
             }],
             count: 1,
+            images: 0,
             now_ms: Some(1_788_242_400_123),
         }
     }
@@ -466,5 +525,35 @@ mod tests {
         assert_eq!(value["target"]["agent"]["transcript"], "/t.jsonl");
         assert!(value["target"].get("filePath").is_none());
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn an_approval_with_notes_is_named_by_its_decision() {
+        let d = dir("approved-notes");
+        let sub = Submission { decision: "approved-with-notes", ..submission(&d, "1. tighten this") };
+        let index = try_append(&sub).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(index).unwrap().trim()).unwrap();
+        assert_eq!(value["decision"], "approved-with-notes");
+        let record = "records/2026-09-01T06-00-00-123Z-annotate-approved-with-notes-plannotator-tui.md";
+        assert_eq!(value["recordFile"], record);
+        let body = std::fs::read_to_string(d.join("feedback/demo").join(record)).unwrap();
+        assert!(body.contains("- Decision: approved-with-notes\n"), "{body}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_bare_approval_or_dismissal_is_a_decision_only_line() {
+        for decision in ["approved", "dismissed"] {
+            let d = dir(decision);
+            let sub = Submission { decision, annotations: Vec::new(), count: 0, ..submission(&d, "") };
+            let index = try_append(&sub).unwrap();
+            let value: serde_json::Value =
+                serde_json::from_str(std::fs::read_to_string(index).unwrap().trim()).unwrap();
+            assert_eq!(value["decision"], decision);
+            assert!(value.get("recordFile").is_none());
+            assert!(!d.join("feedback/demo/records").exists());
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }

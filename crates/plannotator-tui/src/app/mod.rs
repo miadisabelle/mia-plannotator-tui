@@ -1,13 +1,26 @@
 //! Application state. Input handling lives in `input`, drawing in `draw`; this module owns
 //! the data they share and the operations that change it.
 
+mod approve;
 mod archive_view;
-mod compose;
+mod disk;
+mod doc_search;
+#[cfg(test)]
+mod doc_size_tests;
+mod drag;
+#[cfg(test)]
+mod drag_tests;
 mod draw;
+mod editor;
 mod feedback;
+mod file_search;
 mod header;
+mod images;
 mod input;
 mod menu;
+#[cfg(test)]
+mod notes_rail_tests;
+mod pi_target;
 mod pick;
 mod replies;
 mod review;
@@ -17,6 +30,7 @@ mod selection;
 mod send;
 #[cfg(test)]
 mod tests;
+mod viewport;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -26,8 +40,11 @@ use anyhow::{Context, Result};
 use plannotator_tui_schema::{DocumentSource, Kind, Provenance};
 use ratatui::layout::Rect;
 
+use crate::config::UiConfig;
 use crate::delivery::Delivery;
 use crate::doc::Document;
+use crate::gate::{Decision, Gate};
+use crate::keys::{Action, Keymap};
 use crate::layout::DocLayout;
 use crate::store::{Location, Store};
 use crate::tree::Tree;
@@ -39,10 +56,10 @@ use send::SendState;
 pub(super) const GUTTER: u16 = 2;
 
 /// Toolbar items in display order: (glyph, label, key, kind).
-const TOOLBAR: [(&str, &str, char, Kind); 3] = [
-    ("👍", "looks good", 'a', Kind::LooksGood),
-    ("💬", "comment", 'c', Kind::Comment),
-    ("✗", "delete", 'd', Kind::Delete),
+const TOOLBAR: [(&str, &str, Action, Kind); 3] = [
+    ("👍", "looks good", Action::LooksGood, Kind::LooksGood),
+    ("💬", "comment", Action::Comment, Kind::Comment),
+    ("✗", "delete", Action::Delete, Kind::Delete),
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,14 +69,24 @@ enum Mode {
     Compose,
     /// Editing the body of an existing annotation (by id).
     Edit(String),
+    /// Typing the path of an image to attach to an annotation (by id).
+    AttachImage(String),
     /// Quit was asked for while feedback is unsent; the footer asks first.
     ConfirmQuit,
+    /// `clear-all` was pressed; the footer asks before every note on the document goes.
+    ConfirmClearAll,
     /// Choosing which of the agent's recent messages to review.
     Pick,
+    /// Quick Open: finding a file in the folder by name.
+    FileSearch,
+    /// Typing a search of the open document in the footer.
+    Search,
     /// Restoring annotations from finished file reviews.
     Archive,
     /// The header's Review menu is open over a file or folder review.
     ReviewMenu,
+    /// Choosing which agent Send goes to: a Pi session, or an agent in a Herdr pane.
+    PickTarget,
 }
 
 /// Which pane keyboard input goes to.
@@ -73,14 +100,24 @@ enum Focus {
 /// Screen geometry captured during the last draw, for hit-testing input.
 #[derive(Debug, Default, Clone)]
 struct Geometry {
+    /// The whole frame: a mouse report outside it is ignored (`ui::drag::on_screen`).
+    screen: Rect,
     tree: Rect,
     doc: Rect,
+    /// The app's columns, as the tree's automatic showing reads them.
+    width: u16,
+    /// The most columns the document's text could have: what the tree and the rail leave.
+    column_room: u16,
+    /// The columns the compose box wrapped its text to this frame; zero when it is not open.
+    compose_wrap: usize,
     /// Toolbar rect and the column span of each item, in screen coordinates.
     toolbar: Option<(Rect, [Range<u16>; 3])>,
     /// Screen rects of the rail bubbles drawn last frame, with their annotation ids.
     bubbles: Vec<(Rect, String)>,
     /// The header's Send button; `None` when the header was too narrow for it.
     send_button: Option<Rect>,
+    /// The header's Approve button; only a gated review draws it.
+    approve_button: Option<Rect>,
     /// The header's Review button; only file and folder reviews draw it.
     review_button: Option<Rect>,
     undo_button: Option<Rect>,
@@ -90,6 +127,8 @@ struct Geometry {
     archive_rows: Vec<(Rect, usize)>,
     /// Picker rows drawn last frame, with their candidate index.
     pick_rows: Vec<(Rect, usize)>,
+    /// Quick Open result rows drawn last frame, with their position in the results.
+    search_rows: Vec<(Rect, usize)>,
 }
 
 /// A finished selection waiting for an action.
@@ -98,6 +137,9 @@ struct Pending {
     range: Range<usize>,
     /// Document (row, col) where the selection starts; anchors the toolbar and compose box.
     at: (usize, usize),
+    /// Whether leaving the comment box comes back to the toolbar. A block comment opened
+    /// straight from the document never showed one.
+    has_toolbar: bool,
 }
 
 /// Everything about the open document; swapped wholesale when the tree switches files.
@@ -107,23 +149,32 @@ struct Open {
     doc: Document,
     layout: DocLayout,
     store: Store,
+    /// The file's size and mtime when it was loaded; `None` for anything but a readable file.
+    disk: Option<disk::DiskStamp>,
+    /// The last change on disk the footer already reported, so it is said once.
+    disk_noticed: Option<disk::DiskStamp>,
+    /// The rendered text, indexed the first time `/` is pressed on this document.
+    search_index: Option<crate::doc_search::Index>,
+    /// The search the document shows; it belongs to this document alone.
+    search: Option<doc_search::Search>,
 }
 
 impl Open {
     fn new(source: DocumentSource, width: usize, data_dir: &Path, project: &str) -> Result<Self> {
-        let doc = Document::parse(source.content.clone());
-        let layout = DocLayout::build(&doc, width);
+        let disk = disk::DiskStamp::of_source(&source.provenance);
+        let doc = Document::of(&source);
+        let layout = DocLayout::start(&doc, width);
         let store = match (&source.provenance, source.transient) {
             (Provenance::File { path }, false) => {
                 Store::load(&Location::for_file(data_dir, project, path), &doc)?
             }
             _ => Store::transient(),
         };
-        Ok(Self { source, doc, layout, store })
+        Ok(Self { source, doc, layout, store, disk, disk_noticed: None, search_index: None, search: None })
     }
 }
 
-use self::compose::Compose;
+use crate::ui::compose::Compose;
 
 #[allow(clippy::struct_excessive_bools, reason = "independent toggles, none of them a state machine")]
 pub(crate) struct App {
@@ -133,13 +184,32 @@ pub(crate) struct App {
     project: String,
     /// Present in folder mode.
     tree: Option<Tree>,
+    /// Present while Quick Open is showing.
+    file_search: Option<file_search::FileSearch>,
+    /// Present while the search prompt is open.
+    search_prompt: Option<doc_search::Prompt>,
     tree_cursor: usize,
     /// First tree row drawn; follows `tree_cursor` so the selected row stays visible.
     tree_scroll: usize,
     /// `t` toggles; `None` means "automatic by width".
     tree_visible: Option<bool>,
     delivery: Box<dyn Delivery>,
+    /// The target the review started with, while Send goes to an agent picked instead.
+    start_delivery: Option<Box<dyn Delivery>>,
+    /// This review's registry entry and note listener, in an interactive review.
+    pi_link: Option<crate::pi::link::Link>,
+    agent_picker: pi_target::AgentPicker,
+    /// Where the picker looks for agents, and whether Send asks which one first.
+    reach: crate::ui::agent_picker::Reach,
+    /// What to send once the picker that Send opened has a choice.
+    pick_then: Option<send::PickThen>,
     send_state: SendState,
+    last_send: crate::ui::send_button::LastSend,
+    /// What ending the review means; `Gate::Off` unless `--gate` or `--json` asked for a
+    /// decision.
+    pub(crate) gate: Gate,
+    /// How a gated review ended, once it has; quitting without one is a dismissal.
+    decision: Option<Decision>,
     folder_counts: HashMap<PathBuf, feedback::ReviewCounts>,
     /// Annotated files the folder counts could not read, in `review_files` order.
     unreadable_files: Vec<PathBuf>,
@@ -159,6 +229,8 @@ pub(crate) struct App {
     roam: bool,
     /// Index into the rail's placed annotations.
     rail_cursor: usize,
+    /// Whether the rail shows: `[ui] notes_rail`, the last session's choice, `toggle-notes`.
+    notes_rail: crate::notes_rail::NotesRail,
     mode: Mode,
     /// `last`: the agent's recent messages, newest first, and the picker's cursor.
     candidates: Vec<plannotator_tui_hosts::Message>,
@@ -184,10 +256,22 @@ pub(crate) struct App {
     compose: Compose,
     /// Whether the terminal reports Shift+Enter distinctly (kitty keyboard protocol).
     pub(super) shift_enter: bool,
+    pub(crate) keys: Keymap,
+    /// `$VISUAL` or `$EDITOR`, read once at startup; `None` leaves `open-in-editor` asking
+    /// for one.
+    pub(crate) editor: Option<String>,
+    /// Set by `open-in-editor` for the event loop, which owns the terminal, to act on.
+    editor_request: Option<crate::editor::EditorRequest>,
+    /// `[ui]` from the config: the centered viewport and the document width.
+    pub(crate) ui: UiConfig,
     /// The last primary-button press, for double-click detection.
     last_click: Option<(std::time::Instant, u16, u16)>,
+    /// The pointer of the mouse selection being dragged (`drag`).
+    mouse_drag: Option<drag::MouseDrag>,
     geometry: Geometry,
     status: Option<String>,
+    /// When the event loop last compared the open file with its copy on disk.
+    disk_checked: Option<std::time::Instant>,
     frame_ms: f64,
     frame_max_ms: f64,
     /// Copy selections to the terminal clipboard (off for headless runs).
@@ -219,11 +303,21 @@ impl App {
             data_dir,
             project,
             tree: None,
+            file_search: None,
+            search_prompt: None,
             tree_cursor: 0,
             tree_scroll: 0,
             tree_visible: None,
             delivery,
+            start_delivery: None,
+            pi_link: None,
+            agent_picker: pi_target::AgentPicker::default(),
+            reach: crate::ui::agent_picker::Reach::default(),
+            pick_then: None,
             send_state,
+            last_send: crate::ui::send_button::LastSend::None,
+            gate: Gate::Off,
+            decision: None,
             folder_counts: HashMap::new(),
             unreadable_files: Vec::new(),
             undo_archive: Vec::new(),
@@ -238,6 +332,7 @@ impl App {
             cursor: (0, 0),
             roam: false,
             rail_cursor: 0,
+            notes_rail: crate::notes_rail::NotesRail::default(),
             mode: Mode::Browse,
             candidates: Vec::new(),
             pick_cursor: 0,
@@ -251,9 +346,15 @@ impl App {
             terminal_breaks: None,
             compose: Compose::default(),
             shift_enter: false,
+            keys: Keymap::default(),
+            editor: None,
+            editor_request: None,
+            ui: UiConfig::default(),
             last_click: None,
+            mouse_drag: None,
             geometry: Geometry::default(),
             status: None,
+            disk_checked: None,
             frame_ms: 0.0,
             frame_max_ms: 0.0,
             clipboard: false,
@@ -357,12 +458,36 @@ impl App {
             return Ok(());
         }
         let path = row.path.clone();
-        if matches!(&self.open.source.provenance, Provenance::File { path: p } if *p == path) {
+        self.open_file_path(&path)
+    }
+
+    /// Expand the folders above `path` and put the tree cursor on it, with the same count
+    /// refresh an expanded directory gets. Folders the user had expanded stay expanded. The
+    /// file is already open by now, so a folder that cannot be listed is only reported.
+    fn reveal_in_tree(&mut self, path: &Path) {
+        let Some(mut tree) = self.tree.take() else { return };
+        let result = tree.reveal(path);
+        self.refresh_counts(&mut tree);
+        self.tree = Some(tree);
+        match result {
+            Ok(Some(index)) => self.tree_cursor = index,
+            Ok(None) => {}
+            Err(error) => self.status = Some(format!("showing {} in the tree: {error:#}", path.display())),
+        }
+        self.refresh_review_counts();
+        self.derive_send_state();
+        self.keep_tree_cursor_visible(usize::from(self.geometry.tree.height));
+    }
+
+    /// Open `path` in place of the current document. The new document is built first, so a
+    /// file that cannot be read leaves the current one open.
+    fn open_file_path(&mut self, path: &Path) -> Result<()> {
+        if matches!(&self.open.source.provenance, Provenance::File { path: p } if p == path) {
             self.focus = Focus::Document;
             return Ok(());
         }
         let width = self.open.layout.width;
-        self.open = Open::new(read_file(&path)?, width, &self.data_dir, &self.project)?;
+        self.open = Open::new(read_file(path)?, width, &self.data_dir, &self.project)?;
         self.update_open_review_counts();
         self.derive_send_state();
         self.scroll = 0;
@@ -378,6 +503,14 @@ impl App {
         self.status = Some(status);
     }
 
+    /// Say `notice` in the footer ahead of what it says already, as the screen opens.
+    pub(crate) fn add_notice(&mut self, notice: String) {
+        self.status = Some(match self.status.take() {
+            Some(status) => format!("{notice} \u{b7} {status}"),
+            None => notice,
+        });
+    }
+
     /// Mark this as a terminal review whose wrapper broke tokens at `breaks` (sorted).
     pub(crate) fn set_terminal_breaks(&mut self, breaks: Vec<usize>) {
         self.terminal_breaks = Some(breaks);
@@ -391,6 +524,7 @@ impl App {
     /// Annotate a source range: the rendered text is derived from the layout so the
     /// Workspaces web client can find it. Saved immediately.
     fn annotate(&mut self, range: Range<usize>, kind: Kind, body: String) -> Result<()> {
+        self.open.layout.finish();
         let rendered = self.open.layout.rendered_in_range(&self.open.doc.source, &range);
         self.open.store.add(&self.open.doc, range, rendered, kind, body)?;
         self.mark_unsent();
@@ -407,12 +541,42 @@ impl App {
                 self.compose = Compose::default();
             }
             Kind::LooksGood | Kind::Delete => {
-                self.annotate(pending.range, kind, String::new())?;
+                let placed = self.open.store.placed();
+                let repeated = placed.iter().any(|p| p.kind() == kind && *p.range == pending.range);
+                drop(placed);
+                let outcome = if repeated {
+                    "already saved"
+                } else {
+                    self.annotate(pending.range, kind, String::new())?;
+                    "saved"
+                };
                 self.clear_selection();
-                self.status = Some(format!("{} saved", label(kind)));
+                self.status = Some(format!("{} {outcome}", label(kind)));
             }
         }
         Ok(())
+    }
+
+    /// Apply `kind` to the whole selected block, with no toolbar in between.
+    fn act_on_block(&mut self, kind: Kind) -> Result<()> {
+        let (Some(block), Some(rendered)) =
+            (self.open.doc.blocks.get(self.selected), self.open.layout.blocks.get(self.selected))
+        else {
+            return Ok(());
+        };
+        self.pending =
+            Some(Pending { range: block.range.clone(), at: (rendered.first_row, 0), has_toolbar: false });
+        self.act(kind)
+    }
+
+    /// `copy`: the waiting selection's source text to the clipboard. It stays selected.
+    fn copy_pending(&mut self) {
+        let Some(pending) = &self.pending else { return };
+        let Some(text) = self.open.doc.source.get(pending.range.clone()) else { return };
+        if self.clipboard {
+            let _ = crate::delivery::Clipboard.deliver(text);
+        }
+        self.status = Some("copied".to_owned());
     }
 
     /// Begin editing the body of the annotation under the rail cursor.
@@ -474,8 +638,72 @@ impl App {
         }
     }
 
+    /// Wait for the background layout when the view, the cursor, the selected block or a
+    /// pending selection lies past the rows laid out so far, as after a reload deep in a long
+    /// document. A view near the top, as every document opens, does not wait.
+    fn settle_layout_for_view(&mut self) {
+        let height = usize::from(self.geometry.doc.height.max(1));
+        let pending = self.pending.as_ref().map_or(0, |p| p.at.0 + 1);
+        self.open.layout.finish_through((self.scroll + height).max(self.cursor.0 + 1).max(pending));
+        if self.selected >= self.open.layout.blocks.len() {
+            self.open.layout.finish();
+        }
+    }
+
+    /// Add the background layout once it is ready, without waiting for it. True when it
+    /// was added.
+    pub(crate) fn poll_layout(&mut self) -> bool {
+        self.open.layout.poll()
+    }
+
+    /// Whether part of the open document is still being laid out in the background.
+    pub(crate) fn layout_pending(&self) -> bool {
+        !self.open.layout.is_complete()
+    }
+
+    /// Take what the background work has ready, on every wake of the event loop: the rest
+    /// of the layout (a panic there ends the app here), file search results, a change on
+    /// disk, Pi notes, and the agent finder's answer; and a mouse selection held past the
+    /// text's edge scrolls. True when the screen changed.
+    pub(crate) fn poll_background(&mut self) -> bool {
+        let mut changed = self.poll_layout();
+        changed |= self.poll_file_search();
+        changed |= self.poll_disk();
+        changed |= self.poll_pi();
+        changed |= self.reach.poll();
+        changed |= self.step_at_edge(std::time::Instant::now());
+        changed
+    }
+
+    /// Whether background work the screen will show is still running. The event loop
+    /// cannot be woken by it, so it checks more often until it lands.
+    pub(crate) fn background_pending(&self) -> bool {
+        self.file_search_scanning() || self.layout_pending() || self.reach.looking()
+    }
+
+    /// The footer took rows from a document `old_height` tall: scroll just enough to keep what
+    /// the keys act on in view. Anything already off screen stays there, so a reader who
+    /// scrolled away is not pulled back.
+    fn keep_focus_in_view(&mut self, old_height: u16) {
+        let height = usize::from(self.geometry.doc.height.max(1));
+        let row = match &self.pending {
+            Some(pending) => pending.at.0,
+            None if self.roam || self.selection.is_some_and(|s| s.dragging) => self.cursor.0,
+            None => {
+                let Some(block) = self.open.layout.blocks.get(self.selected) else { return };
+                block.first_row + block.rows.len().saturating_sub(1)
+            }
+        };
+        if row >= self.scroll + height && row < self.scroll + usize::from(old_height) {
+            self.scroll = row + 1 - height;
+        }
+    }
+
     fn scroll_by(&mut self, delta: i64) {
         let height = usize::from(self.geometry.doc.height.max(1));
+        // The clamp needs the document's real end, not the end of the rows ready so far.
+        let wanted = (self.scroll as i64 + delta).max(0) as usize;
+        self.open.layout.finish_through(wanted + height);
         let max = self.open.layout.total_rows.saturating_sub(height);
         self.scroll = (self.scroll as i64 + delta).clamp(0, max as i64) as usize;
     }
@@ -550,9 +778,14 @@ impl App {
             return Ok(());
         };
         let path = path.clone();
+        let disk = disk::DiskStamp::of(&path);
         self.open.source = read_file(&path)?;
+        self.open.disk = disk;
+        self.open.disk_noticed = None;
         self.open.doc = Document::parse(self.open.source.content.clone());
-        self.open.layout = DocLayout::build(&self.open.doc, self.open.layout.width);
+        self.open.layout = DocLayout::start(&self.open.doc, self.open.layout.width);
+        self.open.search_index = None;
+        self.open.search = None;
         self.open.store =
             Store::load(&Location::for_file(&self.data_dir, &self.project, &path), &self.open.doc)?;
         self.refresh_review_counts();
@@ -605,7 +838,8 @@ impl App {
         self.annotate(start..start + quote.len(), kind, body)
     }
 
-    pub(crate) fn describe_blocks(&self) -> Vec<String> {
+    pub(crate) fn describe_blocks(&mut self) -> Vec<String> {
+        self.open.layout.finish();
         self.open
             .doc
             .blocks
@@ -622,6 +856,7 @@ impl App {
 
     /// Scroll and select the first visible block.
     pub(crate) fn scroll_for_snapshot(&mut self, delta: i64) {
+        self.open.layout.finish();
         self.scroll_by(delta);
         if let Some(block) = self.open.layout.block_at_row(self.scroll) {
             self.selected = block;
@@ -633,6 +868,7 @@ impl App {
         let start =
             self.open.doc.source.find(quote).ok_or_else(|| anyhow::anyhow!("quote not found: {quote:?}"))?;
         let range = start..start + quote.len();
+        self.open.layout.finish();
         let cells = self.open.layout.blocks.iter().flat_map(|b| {
             b.rows.iter().enumerate().flat_map(move |(ri, row)| {
                 row.cells.iter().enumerate().map(move |(col, cell)| ((b.first_row + ri, col), *cell))

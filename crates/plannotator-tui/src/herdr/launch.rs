@@ -1,5 +1,5 @@
-//! `plannotator-tui herdr open`: resolve what to open, where feedback goes, and how the pane is
-//! placed, then run `herdr plugin pane open`. One command for humans (manifest actions)
+//! `plannotator-tui herdr open` (and `last`, `terminal`, `review`): resolve what to open, where
+//! feedback goes, and how the pane is placed, then run `herdr plugin pane open`. One command for humans (manifest actions)
 //! and agents (the skill). `plan` and `argv` are pure; only `run` touches a process.
 
 use std::path::{Path, PathBuf};
@@ -19,6 +19,10 @@ pub(crate) struct OpenArgs {
     pub(crate) deliver_to: Option<String>,
     /// `last` only: open the newest reply without offering the picker first.
     pub(crate) newest: bool,
+    /// `open` only: a gated review, with Approve beside Send (decision 17).
+    pub(crate) gate: bool,
+    /// `open --gate` only: where the pane publishes the decision; absolute.
+    pub(crate) result_file: Option<PathBuf>,
 }
 
 /// A fully resolved launch.
@@ -45,6 +49,11 @@ pub(crate) struct Launch {
     pub(crate) newest: bool,
     /// Open a pane's recent terminal output instead of `file`.
     pub(crate) terminal: Option<TerminalRead>,
+    /// A gated review of `file`, and where its decision is published.
+    pub(crate) gate: bool,
+    pub(crate) result_file: Option<PathBuf>,
+    /// A code review of the repository at `file`, in this scope (`PLANNOTATOR_TUI_REVIEW`).
+    pub(crate) review: Option<String>,
 }
 
 /// Which pane's output the opened pane reads, and how much of it.
@@ -114,17 +123,28 @@ pub(crate) fn agent_pid(process_info_json: &str) -> Option<(u32, String)> {
     let leader = info.get("foreground_process_group_id").and_then(serde_json::Value::as_u64)?;
     let process = processes.iter().find(|p| pid_of(p) == Some(leader as u32))?;
     let name = name_of(process);
-    let host = name.rsplit('/').next().unwrap_or(&name).to_owned();
+    let host = program_name(&name).to_owned();
     pid_of(process).map(|pid| (pid, if host.is_empty() { "claude".to_owned() } else { host }))
 }
 
+/// A process name without its directory (`/` or `\`) or Windows `.exe` suffix:
+/// `C:\tools\agy.exe` and `/usr/bin/agy` are both `agy`.
+fn program_name(name: &str) -> &str {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    match base.rsplit_once('.') {
+        Some((stem, extension)) if extension.eq_ignore_ascii_case("exe") => stem,
+        _ => base,
+    }
+}
+
 /// Agents whose transcripts the hosts crate can read, by process name.
-fn known_host(name: &str) -> Option<&'static str> {
-    match name.rsplit('/').next().unwrap_or(name) {
+pub(crate) fn known_host(name: &str) -> Option<&'static str> {
+    match program_name(name) {
         "claude" => Some("claude"),
         "codex" => Some("codex"),
         "pi" => Some("pi"),
         "opencode" => Some("opencode"),
+        "agy" => Some("agy"),
         _ => None,
     }
 }
@@ -279,7 +299,39 @@ pub(crate) fn plan(env: &HerdrEnv, config: &Config, args: OpenArgs, cwd: &Path) 
         session: None,
         newest: false,
         terminal: None,
+        gate: args.gate,
+        result_file: args.result_file,
+        review: None,
     })
+}
+
+#[cfg_attr(not(unix), allow(dead_code, reason = "code review is unix only"))]
+/// The folder `herdr review` looks for a repository in: the focused pane's, else the
+/// workspace's, else the launcher's own.
+pub(crate) fn review_folder(env: &HerdrEnv, cwd: &Path) -> PathBuf {
+    let context = env.context.as_ref();
+    context
+        .and_then(|c| c.focused_pane_cwd.clone())
+        .or_else(|| context.and_then(|c| c.workspace_cwd.clone()))
+        .map_or_else(|| cwd.to_path_buf(), PathBuf::from)
+}
+
+#[cfg_attr(not(unix), allow(dead_code, reason = "code review is unix only"))]
+/// Resolve a `review` launch of the repository at `root` (already checked to have changes,
+/// or to be a repository for the picker) in `scope`. Delivery and placement resolve as for `open`.
+pub(crate) fn plan_review(
+    env: &HerdrEnv,
+    config: &Config,
+    args: OpenArgs,
+    root: &Path,
+    scope: String,
+) -> Result<Launch> {
+    let args =
+        OpenArgs { path: Some(root.to_path_buf()), newest: false, gate: false, result_file: None, ..args };
+    let mut launch = plan(env, config, args, root)?;
+    launch.cwd = root.to_path_buf();
+    launch.review = Some(scope);
+    Ok(launch)
 }
 
 /// The `herdr` arguments for a launch.
@@ -328,8 +380,18 @@ pub(crate) fn argv(launch: &Launch) -> Vec<String> {
                 None => {}
             }
         }
+        (None, None) if let Some(scope) = &launch.review => {
+            out.extend(["--env".to_owned(), format!("PLANNOTATOR_TUI_REVIEW={scope}")]);
+            out.extend(["--env".to_owned(), format!("PLANNOTATOR_TUI_REPO={}", launch.file.display())]);
+        }
         (None, None) => {
             out.extend(["--env".to_owned(), format!("PLANNOTATOR_TUI_FILE={}", launch.file.display())]);
+            if launch.gate {
+                out.extend(["--env".to_owned(), "PLANNOTATOR_TUI_GATE=1".to_owned()]);
+            }
+            if let Some(file) = launch.result_file.as_ref().filter(|_| launch.gate) {
+                out.extend(["--env".to_owned(), format!("PLANNOTATOR_TUI_RESULT_FILE={}", file.display())]);
+            }
         }
     }
     if let Some(target) = &launch.deliver {
